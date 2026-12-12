@@ -1,5 +1,6 @@
 #include "terminal.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <locale.h>
@@ -23,6 +24,10 @@
 #ifndef ABUSH_RUNTIME_ROOT
 #define ABUSH_RUNTIME_ROOT "/tmp"
 #endif
+#define DEFAULT_SESSION "default"
+#define DEFAULT_SOCKET "terminal.sock"
+#define NAMED_SOCKET_PREFIX "session-"
+#define NAMED_SOCKET_SUFFIX ".sock"
 
 #if defined(__APPLE__)
 #include <util.h>
@@ -38,8 +43,13 @@ enum {
     FRAME_HEADER = 3,
     IO_TIMEOUT = 5000,
     SHUTDOWN_GRACE = 250,
-    INPUT_LIMIT = 65536
+    INPUT_LIMIT = 65536,
+    MAX_SESSION_NAME = 32,
+    SOCKET_PATH_CAPACITY = sizeof ((struct sockaddr_un *)0)->sun_path,
+    SOCKET_FILENAME_CAPACITY = sizeof (NAMED_SOCKET_PREFIX NAMED_SOCKET_SUFFIX) + MAX_SESSION_NAME
 };
+
+typedef char SessionName[MAX_SESSION_NAME + 1];
 
 typedef struct {
     Buffer bytes;
@@ -412,10 +422,10 @@ static struct sockaddr_un socket_address(const char *path)
     return address;
 }
 
-static int connect_socket(const char *path)
+static int connect_socket(const char *path, bool nonblocking)
 {
     struct sockaddr_un address = socket_address(path);
-    int fd = descriptor(socket(AF_UNIX, SOCK_STREAM, 0), false);
+    int fd = descriptor(socket(AF_UNIX, SOCK_STREAM, 0), nonblocking);
     if (fd < 0)
         return -1;
     if (connect(fd, (struct sockaddr *)&address, sizeof address) == 0)
@@ -600,34 +610,87 @@ static bool private_owner(const struct stat *info)
     return info->st_uid == getuid() && !(info->st_mode & 077);
 }
 
-static int session_socket(bool attach, struct termios *tty, struct winsize size)
+static bool ascii_alnum(unsigned char c)
 {
-    char directory[sizeof ((struct sockaddr_un *)0)->sun_path];
-    char path[sizeof ((struct sockaddr_un *)0)->sun_path];
-    /* Preserve the socket path so this client can reattach to existing sessions. */
-    int len = snprintf(directory, sizeof directory, "%s/sshession-%lu", ABUSH_RUNTIME_ROOT,
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool valid_session_name(const char *name)
+{
+    if (!ascii_alnum(name[0]) || strlen(name) > MAX_SESSION_NAME)
+        return false;
+    for (const char *c = name + 1; *c; c++) {
+        if (!ascii_alnum(*c) && *c != '-' && *c != '_')
+            return false;
+    }
+    return true;
+}
+
+static void show_name_rules(FILE *output)
+{
+    fputs("Use 1-32 ASCII letters, digits, hyphens, or underscores. "
+          "Start with a letter or digit.\n", output);
+}
+
+static int open_runtime_dir(char directory[SOCKET_PATH_CAPACITY], bool create)
+{
+    int len = snprintf(directory, SOCKET_PATH_CAPACITY, "%s/sshession-%lu", ABUSH_RUNTIME_ROOT,
                        (unsigned long)getuid());
-    if (len < 0 || (size_t)len >= sizeof directory ||
-        (size_t)len + sizeof "/terminal.sock" > sizeof path) {
+    if (len < 0 || len >= SOCKET_PATH_CAPACITY) {
         errno = ENAMETOOLONG;
         return -1;
     }
-    memcpy(path, directory, (size_t)len);
-    memcpy(path + len, "/terminal.sock", sizeof "/terminal.sock");
-    if (attach && mkdir(directory, 0700) < 0 && errno != EEXIST)
+    if (create && mkdir(directory, 0700) < 0 && errno != EEXIST)
         return -1;
     int dir = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0)
+        return -1;
+    struct stat info;
+    if (fstat(dir, &info) == 0) {
+        if (private_owner(&info))
+            return dir;
+        errno = EPERM;
+    }
+    int error = errno;
+    close(dir);
+    errno = error;
+    return -1;
+}
+
+static bool socket_path(char path[SOCKET_PATH_CAPACITY], const char *directory, const char *filename)
+{
+    int len = snprintf(path, SOCKET_PATH_CAPACITY, "%s/%s", directory, filename);
+    if (len < 0 || len >= SOCKET_PATH_CAPACITY) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    return true;
+}
+
+static bool missing_socket(int error)
+{
+    return error == ENOENT || error == ECONNREFUSED;
+}
+
+static int session_socket(const char *name, bool attach, struct termios *tty, struct winsize size)
+{
+    char directory[SOCKET_PATH_CAPACITY], path[SOCKET_PATH_CAPACITY];
+    char named_filename[SOCKET_FILENAME_CAPACITY];
+    /* Keep default on the original socket so running sessions survive upgrades. */
+    const char *filename = DEFAULT_SOCKET;
+    if (strcmp(name, DEFAULT_SESSION) != 0) {
+        snprintf(named_filename, sizeof named_filename, NAMED_SOCKET_PREFIX "%s" NAMED_SOCKET_SUFFIX,
+                 name);
+        filename = named_filename;
+    }
+    int dir = open_runtime_dir(directory, attach);
     if (dir < 0)
         return -1;
 
     struct stat info;
     int lock = -1, fd = -1;
-    if (fstat(dir, &info) < 0)
+    if (!socket_path(path, directory, filename))
         goto done;
-    if (!private_owner(&info)) {
-        errno = EPERM;
-        goto done;
-    }
     lock = openat(dir, "start.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (lock < 0 || fstat(lock, &info) < 0)
         goto done;
@@ -637,24 +700,24 @@ static int session_socket(bool attach, struct termios *tty, struct winsize size)
     }
     if (flock(lock, LOCK_EX) < 0)
         goto done;
-    fd = connect_socket(path);
-    if (fd >= 0 || !attach || (errno != ENOENT && errno != ECONNREFUSED))
-        goto done;
 
-    if (fstatat(dir, "terminal.sock", &info, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (fstatat(dir, filename, &info, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!S_ISSOCK(info.st_mode) || info.st_uid != getuid()) {
             errno = EPERM;
             goto done;
         }
-        if (unlinkat(dir, "terminal.sock", 0) < 0 && errno != ENOENT)
+        fd = connect_socket(path, false);
+        if (fd >= 0 || !attach || !missing_socket(errno))
             goto done;
-    } else if (errno != ENOENT) {
+        if (unlinkat(dir, filename, 0) < 0 && errno != ENOENT)
+            goto done;
+    } else if (!attach || errno != ENOENT) {
         goto done;
     }
     close(dir);
     dir = -1;
     if (start_daemon(path, lock, tty, size))
-        fd = connect_socket(path);
+        fd = connect_socket(path, false);
 
 done:
     {
@@ -666,6 +729,180 @@ done:
         errno = error;
     }
     return fd;
+}
+
+static bool name_from_socket(const char *filename, SessionName name)
+{
+    if (strcmp(filename, DEFAULT_SOCKET) == 0) {
+        strcpy(name, DEFAULT_SESSION);
+        return true;
+    }
+    const size_t prefix = sizeof NAMED_SOCKET_PREFIX - 1;
+    const size_t suffix = sizeof NAMED_SOCKET_SUFFIX - 1;
+    size_t len = strlen(filename);
+    if (len <= prefix + suffix || len > prefix + MAX_SESSION_NAME + suffix ||
+        strncmp(filename, NAMED_SOCKET_PREFIX, prefix) != 0 ||
+        strcmp(filename + len - suffix, NAMED_SOCKET_SUFFIX) != 0)
+        return false;
+    size_t name_len = len - prefix - suffix;
+    memcpy(name, filename + prefix, name_len);
+    name[name_len] = '\0';
+    return valid_session_name(name) && strcmp(name, DEFAULT_SESSION) != 0;
+}
+
+static int compare_names(const void *left, const void *right)
+{
+    return strcmp(left, right);
+}
+
+static int collect_sessions(SessionName **names, size_t *count)
+{
+    *names = NULL;
+    *count = 0;
+    char directory[SOCKET_PATH_CAPACITY], path[SOCKET_PATH_CAPACITY];
+    int dir = open_runtime_dir(directory, false);
+    if (dir < 0)
+        return errno == ENOENT ? 0 : -1;
+    DIR *entries = fdopendir(dir);
+    if (!entries) {
+        int error = errno;
+        close(dir);
+        errno = error;
+        return -1;
+    }
+
+    Buffer found = {0};
+    int error = 0;
+    while (true) {
+        errno = 0;
+        struct dirent *entry = readdir(entries);
+        if (!entry) {
+            error = errno;
+            break;
+        }
+        SessionName name = {0};
+        if (!name_from_socket(entry->d_name, name))
+            continue;
+        struct stat info;
+        if (fstatat(dir, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) < 0) {
+            if (errno == ENOENT)
+                continue;
+            error = errno;
+            break;
+        }
+        if (!S_ISSOCK(info.st_mode) || info.st_uid != getuid())
+            continue;
+        if (!socket_path(path, directory, entry->d_name)) {
+            error = errno;
+            break;
+        }
+        int probe = connect_socket(path, true);
+        if (probe >= 0) {
+            close(probe);
+        } else if (missing_socket(errno)) {
+            continue;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINPROGRESS) {
+            error = errno;
+            break;
+        }
+        if (!append(&found, name, sizeof name)) {
+            error = ENOMEM;
+            break;
+        }
+    }
+    closedir(entries);
+    if (error) {
+        free(found.data);
+        errno = error;
+        return -1;
+    }
+    *names = (SessionName *)found.data;
+    *count = found.len / sizeof(SessionName);
+    if (*count > 1)
+        qsort(*names, *count, sizeof(SessionName), compare_names);
+    return 0;
+}
+
+static int list_sessions(void)
+{
+    SessionName *names;
+    size_t count;
+    if (collect_sessions(&names, &count) < 0)
+        return failure("list sessions");
+    for (size_t i = 0; i < count; i++)
+        puts(names[i]);
+    free(names);
+    if (fflush(stdout) == EOF || ferror(stdout))
+        return failure("write session list");
+    return 0;
+}
+
+static int read_picker_line(const char *prompt, char **line, size_t *capacity)
+{
+    if (stopping)
+        return 0;
+    fputs(prompt, stdout);
+    if (fflush(stdout) == EOF || ferror(stdout))
+        return -1;
+    ssize_t len = getline(line, capacity, stdin);
+    if (len < 0)
+        return feof(stdin) || stopping ? 0 : -1;
+    if (len > 0 && (*line)[len - 1] == '\n')
+        (*line)[--len] = '\0';
+    if ((size_t)len != strlen(*line))
+        (*line)[0] = '\0';
+    return 1;
+}
+
+static int pick_session(SessionName selected)
+{
+    SessionName *names;
+    size_t count;
+    if (collect_sessions(&names, &count) < 0)
+        return -1;
+    if (count < 2) {
+        strcpy(selected, count ? names[0] : DEFAULT_SESSION);
+        free(names);
+        return 1;
+    }
+
+    puts("Choose an abush session");
+    for (size_t i = 0; i < count; i++)
+        printf("  %zu) %s\n", i + 1, names[i]);
+    puts("  n) New named session\n  q) Cancel");
+    char *line = NULL;
+    size_t capacity = 0;
+    int result;
+    while ((result = read_picker_line("Selection: ", &line, &capacity)) > 0) {
+        if (strcmp(line, "q") == 0) {
+            result = 0;
+            break;
+        }
+        if (strcmp(line, "n") == 0) {
+            result = read_picker_line("Session name (Enter to go back): ", &line, &capacity);
+            if (result <= 0)
+                break;
+            if (valid_session_name(line)) {
+                strcpy(selected, line);
+                break;
+            }
+            if (*line)
+                show_name_rules(stdout);
+            continue;
+        }
+        char *end;
+        unsigned long number = strtoul(line, &end, 10);
+        if (*line && !*end && number > 0 && number <= count) {
+            strcpy(selected, names[number - 1]);
+            break;
+        }
+        puts("Choose a session number, n, or q.");
+    }
+    int error = errno;
+    free(line);
+    free(names);
+    errno = error;
+    return result;
 }
 
 static int print_history(int fd)
@@ -754,11 +991,20 @@ static bool attach_loop(int fd, int tty, Queue *to_server)
     return ok;
 }
 
-static int attach_terminal(void)
+static int attach_terminal(const char *name)
 {
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fprintf(stderr, "abush: attach requires a terminal (use ssh -t)\n");
         return 1;
+    }
+    SessionName selected;
+    if (!name) {
+        int result = pick_session(selected);
+        if (stopping)
+            return 128 + stopping;
+        if (result <= 0)
+            return result == 0 ? 0 : failure("choose session");
+        name = selected;
     }
     int tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (tty < 0)
@@ -768,9 +1014,11 @@ static int attach_terminal(void)
         return failure("read terminal settings");
     struct winsize size = tty_size(tty);
     close(tty);
-    int fd = session_socket(true, &original, size);
-    if (fd < 0)
-        return failure("start or attach the remote session");
+    int fd = session_socket(name, true, &original, size);
+    if (fd < 0) {
+        fprintf(stderr, "abush: cannot start or attach session '%s': %s\n", name, strerror(errno));
+        return 1;
+    }
     if (descriptor(fd, true) < 0)
         return failure("configure session socket");
     tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
@@ -803,26 +1051,39 @@ static int attach_terminal(void)
 
 int main(int argc, char *argv[])
 {
-    if (argc != 2 || (strcmp(argv[1], "attach") && strcmp(argv[1], "history"))) {
-        fprintf(stderr, "usage: abush attach|history\n");
+    bool attach = argc >= 2 && strcmp(argv[1], "attach") == 0;
+    bool history = argc >= 2 && strcmp(argv[1], "history") == 0;
+    bool list = argc == 2 && strcmp(argv[1], "list") == 0;
+    if (argc > 3 || (!attach && !history && !list)) {
+        fprintf(stderr, "usage: abush attach [NAME] | history [NAME] | list\n");
+        return 2;
+    }
+    const char *name = argc == 3 ? argv[2] : NULL;
+    if (name && !valid_session_name(name)) {
+        fputs("abush: invalid session name. ", stderr);
+        show_name_rules(stderr);
         return 2;
     }
     setlocale(LC_CTYPE, "");
     if (MB_CUR_MAX == 1 && !setlocale(LC_CTYPE, "C.UTF-8"))
         setlocale(LC_CTYPE, "en_US.UTF-8");
     handle(SIGPIPE, SIG_IGN);
-    if (strcmp(argv[1], "attach") == 0) {
+    if (list)
+        return list_sessions();
+    if (attach) {
         handle(SIGHUP, on_signal);
         handle(SIGTERM, on_signal);
         handle(SIGINT, on_signal);
         handle(SIGQUIT, on_signal);
         handle(SIGWINCH, on_signal);
-        return attach_terminal();
+        return attach_terminal(name);
     }
-    int fd = session_socket(false, NULL, (struct winsize){0});
+    if (!name)
+        name = DEFAULT_SESSION;
+    int fd = session_socket(name, false, NULL, (struct winsize){0});
     if (fd < 0) {
-        if (errno == ENOENT || errno == ECONNREFUSED) {
-            fprintf(stderr, "abush: no active session\n");
+        if (missing_socket(errno)) {
+            fprintf(stderr, "abush: no active session named '%s'\n", name);
             return 1;
         }
         return failure("connect to remote session");

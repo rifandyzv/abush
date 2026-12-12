@@ -89,6 +89,20 @@ def wait_for_socket_removal(path):
         time.sleep(0.02)
 
 
+def active_after_takeover(first, second):
+    # Whichever client claims the session last owns input.
+    deadline = time.monotonic() + 5
+    while first.pid and second.pid:
+        for client in (first, second):
+            pid, _ = os.waitpid(client.pid, os.WNOHANG)
+            if pid:
+                client.pid = None
+        if time.monotonic() >= deadline:
+            raise AssertionError("simultaneous attaches did not settle on a single client")
+        time.sleep(0.02)
+    return first if first.pid else second
+
+
 def exercise(binary, directory, attach=None, history=None):
     clients = []
     socket = directory / f"sshession-{os.getuid()}" / "terminal.sock"
@@ -107,19 +121,7 @@ def exercise(binary, directory, attach=None, history=None):
         socket.parent.mkdir(mode=0o700)
         with unix_socket.socket(unix_socket.AF_UNIX) as stale:
             stale.bind(str(socket))
-        first = connect()
-        second = connect()
-        # Both clients can finish startup. Whichever claims the live session last owns input.
-        deadline = time.monotonic() + 5
-        while first.pid and second.pid:
-            for client in (first, second):
-                pid, _ = os.waitpid(client.pid, os.WNOHANG)
-                if pid:
-                    client.pid = None
-            if time.monotonic() >= deadline:
-                raise AssertionError("simultaneous attaches did not settle on a single client")
-            time.sleep(0.02)
-        client = first if first.pid else second
+        client = active_after_takeover(connect(), connect())
         client.expect(rb"\x1b\[\?25h")
         client.send("exec /bin/bash --noprofile --norc\n")
         client.expect(rb"bash-[0-9.]+[#$]")
@@ -208,12 +210,149 @@ def exercise(binary, directory, attach=None, history=None):
             client.close()
 
 
+def exercise_named_sessions(binary, directory):
+    clients = []
+    runtime = directory / f"sshession-{os.getuid()}"
+
+    def connect(name=None):
+        command = [str(binary), "attach"]
+        if name is not None:
+            command.append(name)
+        client = Client(command)
+        clients.append(client)
+        return client
+
+    def output(*args):
+        return subprocess.check_output([binary, *args], timeout=5)
+
+    def seed(client, label):
+        client.expect(rb"\x1b\[\?25h")
+        client.send("exec /bin/bash --noprofile --norc\n")
+        client.expect(rb"bash-[0-9.]+[#$]")
+        client.send(
+            f"stty -echo; for ((i=1; i<=40; i++)); do printf '%s-line-%02d\\n' {label} \"$i\"; done; "
+            f"printf '%s_SCREEN:%s\\n' {label} \"$$\"\n"
+        )
+        (pid,) = client.expect(label.encode() + rb"_SCREEN:(\d+)")
+        return pid
+
+    try:
+        assert output("list") == b""
+        with unix_socket.socket(unix_socket.AF_UNIX) as stale:
+            stale.bind(str(runtime / "session-ops.sock"))
+        assert output("list") == b""
+        for name in ("../work", "bad name", "_work", "w" * 33, "", "séance"):
+            invalid = subprocess.run([binary, "attach", name], capture_output=True, timeout=5)
+            assert invalid.returncode == 2 and b"invalid session name" in invalid.stderr
+        assert output("list") == b""
+
+        work = connect("work")
+        work_pid = seed(work, "WORK")
+        work.close()
+        work = connect()
+        assert work.expect(rb"WORK_SCREEN:(\d+)") == (work_pid,)
+        assert output("list") == b"work\n"
+
+        ops = active_after_takeover(connect("ops"), connect("ops"))
+        ops_pid = seed(ops, "OPS")
+        assert ops_pid != work_pid
+        assert output("list") == b"ops\nwork\n"
+        work_history = output("history", "work")
+        ops_history = output("history", "ops")
+        assert b"WORK-line-01\n" in work_history and b"OPS-line-" not in work_history
+        assert b"OPS-line-01\n" in ops_history and b"WORK-line-" not in ops_history
+        no_default = subprocess.run([binary, "history"], capture_output=True, timeout=5)
+        assert no_default.returncode == 1 and b"default" in no_default.stderr
+        ops.close()
+        ops = connect("ops")
+        assert ops.expect(rb"OPS_SCREEN:(\d+)") == (ops_pid,)
+
+        picker = connect()
+        picker.expect(rb"1\) ops\r?\n  2\) work")
+        picker.expect(rb"Selection: ")
+        picker.send("q\n")
+        assert picker.wait() == 0
+        assert output("list") == b"ops\nwork\n"
+
+        work.close()
+        picker = connect()
+        picker.expect(rb"Selection: ")
+        picker.send("2\n")
+        assert picker.expect(rb"WORK_SCREEN:(\d+)") == (work_pid,)
+        picker.send("exit\n")
+        assert picker.wait() == 0
+        wait_for_socket_removal(runtime / "session-work.sock")
+        assert output("list") == b"ops\n"
+        assert output("history", "ops") == ops_history
+
+        work = connect("work")
+        assert seed(work, "WORK") != work_pid
+        picker = connect()
+        picker.expect(rb"Selection: ")
+        picker.send("n\n")
+        picker.expect(rb"Session name")
+        picker.send("bad name\n")
+        picker.expect(rb"Use 1-32 ASCII letters")
+        picker.expect(rb"Selection: ")
+        picker.send("n\n")
+        picker.expect(rb"Session name")
+        picker.send("scratch\n")
+        seed(picker, "SCRATCH")
+        assert output("list") == b"ops\nscratch\nwork\n"
+
+        for client in (picker, work, ops):
+            client.send("exit\n")
+            assert client.wait() == 0
+        assert output("list") == b""
+    finally:
+        for name in ("ops", "work", "scratch"):
+            if (runtime / f"session-{name}.sock").exists():
+                cleanup = connect(name)
+                with contextlib.suppress(AssertionError, OSError):
+                    cleanup.expect(rb"\x1b\[\?25h", timeout=2)
+                    cleanup.send(b"exit\n")
+                    cleanup.wait(timeout=2)
+        for client in clients:
+            client.close()
+
+
+def exercise_wrapper(directory):
+    fake_ssh = directory / "ssh"
+    fake_ssh.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@"\n')
+    fake_ssh.chmod(0o700)
+    env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}")
+    remote = 'exec "$HOME/.local/bin/abush"'
+    calls = (
+        ([], ["-e", "~", "-t"], "attach"),
+        (["attach", "work-2_test"], ["-e", "~", "-t"], "attach work-2_test"),
+        (["list"], ["-T"], "list"),
+        (["history"], ["-T"], "history"),
+        (["history", "ops"], ["-T"], "history ops"),
+    )
+    invalid_args = (["attach", "bad name"], ["history", "../ops"], ["list", "extra"],
+                    ["attach", "séance"], ["attach", "w" * 33], ["attach", ""])
+    for shell in ("bash", "zsh"):
+        if not shutil.which(shell):
+            continue
+        command = [shell, "-c", 'source ./abush.sh; abush "$@"', shell]
+        for args, flags, action in calls:
+            result = subprocess.check_output(
+                command + ["workbox", *args], env=env, text=True, timeout=5
+            )
+            assert result.splitlines() == [*flags, "--", "workbox", f"{remote} {action}"]
+        for args in invalid_args:
+            result = subprocess.run(command + ["workbox", *args], env=env, capture_output=True, timeout=5)
+            assert result.returncode == 2 and result.stdout == b""
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="abush-test-", dir="/tmp") as tmp:
         directory = Path(tmp)
         binary = directory / "abush"
         subprocess.run(["make", f"BIN={binary}", f"RUNTIME_ROOT={directory}"], check=True)
         exercise(binary, directory)
+        exercise_named_sessions(binary, directory)
+        exercise_wrapper(directory)
     print("PTY integration passed")
 
 
